@@ -16,7 +16,6 @@ export default function RootLayout({
       <body>
         {children}
       </body>
-      <script src="opus-decoder.min.js"></script>
     </html>
   );
 }

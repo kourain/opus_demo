@@ -1,5 +1,4 @@
-"use client";
-import "client-only";
+import { OggOpusDecoder } from "ogg-opus-decoder";
 /**
  * <opus-audio> Custom Element
  * Tự động fallback sang WASM khi trình duyệt không hỗ trợ Opus native.
@@ -12,17 +11,17 @@ import "client-only";
  *   import '@/components/OpusAudio';
  *   <opus-audio src="/audio.opus" controls></opus-audio>
  */
-const CHUNK_SIZE = 256 * 1024; // 256KB mỗi lần fetch
+const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB mỗi lần fetch
 const SCHEDULE_AHEAD = 2; // Số giây lên lịch trước
 
 // ─── Kiểm tra hỗ trợ Opus native ─────────────────────────────────────────────
 function canPlayOpusNative(): boolean {
   const audio = document.createElement("audio");
-//   return (
-//     audio.canPlayType("audio/ogg; codecs=opus") !== "" ||
-//     audio.canPlayType("audio/webm; codecs=opus") !== ""
-//   );
-return false; // Tạm tắt kiểm tra native để test WASM fallback
+  //   return (
+  //     audio.canPlayType("audio/ogg; codecs=opus") !== "" ||
+  //     audio.canPlayType("audio/webm; codecs=opus") !== ""
+  //   );
+  return false; // Tạm tắt kiểm tra native để test WASM fallback
 }
 
 // ─── Template UI controls ─────────────────────────────────────────────────────
@@ -82,6 +81,14 @@ function createTemplate(): HTMLTemplateElement {
         font-size: 11px;
         color: #888;
       }
+
+      .btn-speed {
+        font-size: 11px;
+        font-weight: 600;
+        min-width: 36px;
+        text-align: center;
+        color: #1a73e8;
+      }
     </style>
 
     <!-- Native fallback: hiển thị khi trình duyệt hỗ trợ -->
@@ -105,6 +112,8 @@ function createTemplate(): HTMLTemplateElement {
         <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/>
       </svg>
       <input type="range" class="volume" min="0" max="1" step="0.01" value="1" title="Âm lượng">
+
+      <button class="btn-speed" title="Tốc độ phát">1x</button>
 
       <span class="loading" hidden>Đang tải...</span>
     </div>
@@ -131,6 +140,7 @@ class OpusAudioElement extends HTMLElement {
   private volumeBar!: HTMLInputElement;
   private timeLabel!: HTMLSpanElement;
   private loadingLabel!: HTMLSpanElement;
+  private btnSpeed!: HTMLButtonElement;
 
   // ── WASM state ──
   private audioCtx: AudioContext | null = null;
@@ -144,11 +154,16 @@ class OpusAudioElement extends HTMLElement {
   private _volume = 1;
   private _playing = false;
   private _useNative = false;
+  private _playbackRate = 1;
 
   private seekOffset = 0;
   private playStartCtxTime = 0;
   private timerInterval: ReturnType<typeof setInterval> | null = null;
   private totalBytes = 0;
+
+  // Cache Ogg headers (OpusHead + OpusTags pages) để seek không cần fetch từ đầu
+  private oggHeaderBytes: Uint8Array | null = null;
+  private oggHeaderEndOffset = 0; // byte offset nơi audio data bắt đầu
 
   // ── Observed attributes ──
   static get observedAttributes() {
@@ -172,6 +187,7 @@ class OpusAudioElement extends HTMLElement {
     this.volumeBar = this.shadow.querySelector(".volume")!;
     this.timeLabel = this.shadow.querySelector(".time")!;
     this.loadingLabel = this.shadow.querySelector(".loading")!;
+    this.btnSpeed = this.shadow.querySelector(".btn-speed")!;
   }
 
   // ─── Bind UI events ─────────────────────────────────────────────────────────
@@ -191,6 +207,14 @@ class OpusAudioElement extends HTMLElement {
 
     this.volumeBar.addEventListener("input", () => {
       this.volume = parseFloat(this.volumeBar.value);
+    });
+
+    // Tốc độ phát: cycle qua các giá trị phổ biến
+    const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+    this.btnSpeed.addEventListener("click", () => {
+      const curIdx = speeds.indexOf(this._playbackRate);
+      const nextIdx = (curIdx + 1) % speeds.length;
+      this.playbackRate = speeds[nextIdx];
     });
   }
 
@@ -302,7 +326,7 @@ class OpusAudioElement extends HTMLElement {
       if (lastGranule > 0) {
         return (lastGranule - preSkip) / 48000;
       }
-    } catch {}
+    } catch { }
 
     return 0;
   }
@@ -322,9 +346,62 @@ class OpusAudioElement extends HTMLElement {
       this._duration = await this.readDuration();
     }
 
+    // Cache Ogg headers (OpusHead + OpusTags) để seek nhanh
+    await this.cacheOggHeaders();
+
     this.seekBar.max = String(this._duration);
     this.updateTimeLabel();
     this.dispatchEvent(new Event("loadedmetadata"));
+  }
+
+  /**
+   * Fetch ~16KB đầu file, tìm 3 OggS markers:
+   *  - Page 0: BOS (OpusHead)
+   *  - Page 1: OpusTags
+   *  - Page 2+: audio data bắt đầu
+   * Cache bytes từ 0 → đầu page audio đầu tiên.
+   */
+  private async cacheOggHeaders() {
+    try {
+      const HEADER_FETCH = 16 * 1024; // 16KB đủ cho headers
+      const res = await fetch(this._src, {
+        headers: { Range: `bytes=0-${HEADER_FETCH - 1}` },
+      });
+      if (!res.ok) return;
+
+      const buf = new Uint8Array(await res.arrayBuffer());
+
+      // Tìm OggS markers — cần ít nhất 3 (BOS, Tags, first audio page)
+      let oggPageCount = 0;
+      let audioPageStart = 0;
+
+      for (let i = 0; i < buf.length - 4; i++) {
+        if (
+          buf[i] === 0x4f &&     // O
+          buf[i + 1] === 0x67 && // g
+          buf[i + 2] === 0x67 && // g
+          buf[i + 3] === 0x53    // S
+        ) {
+          oggPageCount++;
+          if (oggPageCount === 3) {
+            // Đây là page audio đầu tiên — headers kết thúc tại đây
+            audioPageStart = i;
+            break;
+          }
+        }
+      }
+
+      if (audioPageStart > 0) {
+        this.oggHeaderBytes = buf.slice(0, audioPageStart);
+        this.oggHeaderEndOffset = audioPageStart;
+      } else {
+        // Fallback: dùng toàn bộ 16KB đã fetch làm header
+        this.oggHeaderBytes = buf;
+        this.oggHeaderEndOffset = buf.length;
+      }
+    } catch {
+      console.warn("[OpusAudio] Không cache được Ogg headers");
+    }
   }
 
   // ─── Public API: play() ─────────────────────────────────────────────────────
@@ -343,7 +420,8 @@ class OpusAudioElement extends HTMLElement {
     this.scheduledNodes.forEach((n) => {
       try {
         n.stop();
-      } catch {}
+        n.disconnect();
+      } catch { }
     });
     this.scheduledNodes = [];
 
@@ -367,15 +445,25 @@ class OpusAudioElement extends HTMLElement {
     this.setLoading(true);
 
     try {
-      const decoder = new window["opus-decoder"].OpusDecoderWebWorker();
-    //   const decoder = new Opusde
+      const decoder = new OggOpusDecoder();
       await decoder.ready;
 
-      // Tính byte offset theo tỉ lệ thời gian (xấp xỉ)
-      let byteOffset =
-        this._duration > 0 && this.totalBytes > 0
-          ? Math.floor((this.seekOffset / this._duration) * this.totalBytes)
-          : 0;
+      // Tính byte offset tương đối từ duration & totalBytes
+      let byteOffset = 0;
+      const audioDataSize = this.totalBytes - this.oggHeaderEndOffset;
+
+      if (this.seekOffset > 0 && this._duration > 0 && this.oggHeaderBytes) {
+        // Feed cached Ogg headers cho decoder trước
+        await decoder.decode(this.oggHeaderBytes);
+
+        // Tính byte offset trong phần audio data (sau headers)
+        const ratio = this.seekOffset / this._duration;
+        byteOffset = this.oggHeaderEndOffset +
+          Math.floor(ratio * audioDataSize);
+
+        // Căn chỉnh về Ogg page boundary gần nhất bằng cách tìm "OggS" marker
+        byteOffset = await this.findNearestOggPage(byteOffset);
+      }
 
       let nextPlayAt = this.audioCtx!.currentTime;
       this.setLoading(false);
@@ -397,17 +485,17 @@ class OpusAudioElement extends HTMLElement {
         if (res.status === 200 && byteOffset > 0) {
           console.warn("Server không hỗ trợ Range Request, tải toàn bộ file");
           const all = new Uint8Array(await res.arrayBuffer());
-          const result = await decoder.decodeFrame(all);
-          await this.scheduleBuffer(result, nextPlayAt);
+          const result = await decoder.decode(all);
+          nextPlayAt = this.scheduleAudioBuffer(result, nextPlayAt);
           break;
         }
 
         const chunk = new Uint8Array(await res.arrayBuffer());
         if (chunk.length === 0) break;
 
-        const result = await decoder.decodeFrame(chunk);
+        const result = await decoder.decode(chunk);
         if (result.samplesDecoded > 0) {
-          nextPlayAt = await this.scheduleBuffer(result, nextPlayAt);
+          nextPlayAt = this.scheduleAudioBuffer(result, nextPlayAt);
         }
 
         byteOffset += chunk.length;
@@ -441,15 +529,62 @@ class OpusAudioElement extends HTMLElement {
     }
   }
 
+  /**
+   * Tìm Ogg page boundary ("OggS" marker) gần nhất tại hoặc sau byteOffset.
+   * Fetch một đoạn nhỏ từ vị trí đó và scan tìm marker.
+   */
+  private async findNearestOggPage(byteOffset: number): Promise<number> {
+    try {
+      // Fetch 4KB để tìm OggS marker
+      const scanSize = 4096;
+      const start = Math.max(this.oggHeaderEndOffset, byteOffset - scanSize);
+      const end = Math.min(start + scanSize * 2 - 1, this.totalBytes - 1);
+
+      const res = await fetch(this._src, {
+        headers: { Range: `bytes=${start}-${end}` },
+      });
+      if (!res.ok) return byteOffset;
+
+      const buf = new Uint8Array(await res.arrayBuffer());
+      const targetOffset = byteOffset - start; // vị trí tương đối trong buf
+
+      // Tìm "OggS" gần nhất tại hoặc sau targetOffset
+      for (let i = Math.max(0, targetOffset); i < buf.length - 3; i++) {
+        if (
+          buf[i] === 0x4f &&
+          buf[i + 1] === 0x67 &&
+          buf[i + 2] === 0x67 &&
+          buf[i + 3] === 0x53
+        ) {
+          return start + i;
+        }
+      }
+
+      // Không tìm thấy → tìm lùi lại
+      for (let i = Math.min(targetOffset, buf.length - 4); i >= 0; i--) {
+        if (
+          buf[i] === 0x4f &&
+          buf[i + 1] === 0x67 &&
+          buf[i + 2] === 0x67 &&
+          buf[i + 3] === 0x53
+        ) {
+          return start + i;
+        }
+      }
+    } catch { }
+
+    return byteOffset;
+  }
+
   // ─── Schedule AudioBuffer vào AudioContext ───────────────────────────────────
-  private async scheduleBuffer(
+  private scheduleAudioBuffer(
     result: {
       channelData: Float32Array[];
       samplesDecoded: number;
       sampleRate: number;
     },
     nextPlayAt: number,
-  ): Promise<number> {
+  ): number {
     const { channelData, samplesDecoded, sampleRate } = result;
     const ctx = this.audioCtx!;
 
@@ -459,18 +594,12 @@ class OpusAudioElement extends HTMLElement {
       sampleRate,
     );
     channelData.forEach((ch, i) => {
-      const new_ch = new Float32Array(audioBuf.length);
-      audioBuf.copyToChannel(new_ch, i);
+      audioBuf.copyToChannel(ch as Float32Array<ArrayBuffer>, i);
     });
-
-    // Cập nhật duration nếu chưa có
-    if (this._duration === 0) {
-      // Ước tính dựa vào tỉ lệ đã decode
-      // (sẽ chính xác dần khi decode thêm)
-    }
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuf;
+    source.playbackRate.value = this._playbackRate;
     source.connect(this.gainNode!);
 
     const startAt = Math.max(
@@ -486,18 +615,30 @@ class OpusAudioElement extends HTMLElement {
       if (idx !== -1) this.scheduledNodes.splice(idx, 1);
     };
 
-    return startAt + audioBuf.duration;
+    // Thời gian thực tế phát = duration / playbackRate
+    return startAt + audioBuf.duration / this._playbackRate;
   }
 
   // ─── Public API: pause() ────────────────────────────────────────────────────
   pause() {
     if (this._useNative) return this.nativeAudio.pause();
 
+    // Lưu lại thời gian hiện tại trước khi dừng
+    if (this.audioCtx) {
+      const elapsed = this.audioCtx.currentTime - this.playStartCtxTime;
+      this._currentTime = this.seekOffset + elapsed;
+    }
+
     this.abortCtrl?.abort();
-    this.audioCtx?.suspend();
+    // Dừng tất cả node đang phát
+    this.scheduledNodes.forEach((n) => {
+      try { n.stop(); n.disconnect(); } catch { }
+    });
+    this.scheduledNodes = [];
     this._playing = false;
     this.updatePlayIcon();
     this.stopTimer();
+    this.updateTimeLabel();
     this.dispatchEvent(new Event("pause"));
   }
 
@@ -541,6 +682,34 @@ class OpusAudioElement extends HTMLElement {
     return this._useNative ? this.nativeAudio.paused : !this._playing;
   }
 
+  // ─── Public API: playbackRate ────────────────────────────────────────────────
+  get playbackRate() {
+    return this._playbackRate;
+  }
+  set playbackRate(value: number) {
+    // Lưu lại thời gian hiện tại trước khi đổi tốc độ
+    if (this._playing && this.audioCtx) {
+      const elapsed = (this.audioCtx.currentTime - this.playStartCtxTime) * this._playbackRate;
+      this.seekOffset += elapsed;
+      this.playStartCtxTime = this.audioCtx.currentTime;
+    }
+
+    this._playbackRate = Math.max(0.25, Math.min(4, value));
+
+    if (this._useNative) {
+      this.nativeAudio.playbackRate = this._playbackRate;
+    } else {
+      // Cập nhật playbackRate cho tất cả node đang phát
+      this.scheduledNodes.forEach((n) => {
+        n.playbackRate.value = this._playbackRate;
+      });
+    }
+
+    // Cập nhật UI
+    this.btnSpeed.textContent = `${this._playbackRate}x`;
+    this.dispatchEvent(new Event("ratechange"));
+  }
+
   // ─── canPlayType() — tương thích API HTMLMediaElement ───────────────────────
   canPlayType(type: string): "" | "maybe" | "probably" {
     if (
@@ -558,8 +727,28 @@ class OpusAudioElement extends HTMLElement {
     this.stopTimer();
     this.timerInterval = setInterval(() => {
       if (!this.audioCtx) return;
-      const elapsed = this.audioCtx.currentTime - this.playStartCtxTime;
+      const elapsed = (this.audioCtx.currentTime - this.playStartCtxTime) * this._playbackRate;
       this._currentTime = this.seekOffset + elapsed;
+
+      // Tự động dừng khi vượt quá duration
+      if (this._duration > 0 && this._currentTime >= this._duration) {
+        this._currentTime = this._duration;
+        this.updateTimeLabel();
+        this.seekBar.value = String(this._currentTime);
+        this.dispatchEvent(new Event("timeupdate"));
+        // Dừng phát
+        this.abortCtrl?.abort();
+        this.scheduledNodes.forEach((n) => {
+          try { n.stop(); n.disconnect(); } catch { }
+        });
+        this.scheduledNodes = [];
+        this._playing = false;
+        this.updatePlayIcon();
+        this.stopTimer();
+        this.dispatchEvent(new Event("ended"));
+        return;
+      }
+
       this.updateTimeLabel();
       this.seekBar.value = String(this._currentTime);
       this.dispatchEvent(new Event("timeupdate"));
@@ -615,23 +804,3 @@ if (typeof window !== "undefined" && !customElements.get("opus-audio")) {
 }
 
 export default OpusAudioElement;
-
-// ─── Type augmentation cho JSX (Next.js / React) ────────────────────────────
-declare global {
-  interface HTMLElementTagNameMap {
-    "opus-audio": OpusAudioElement;
-  }
-  namespace JSX {
-    interface IntrinsicElements {
-      "opus-audio": React.DetailedHTMLProps<
-        React.HTMLAttributes<OpusAudioElement> & {
-          src?: string;
-          controls?: boolean;
-          autoplay?: boolean;
-          volume?: number;
-        },
-        OpusAudioElement
-      >;
-    }
-  }
-}
